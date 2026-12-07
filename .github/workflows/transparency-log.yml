@@ -11,6 +11,10 @@ name: Transparency log
 # authorities over the whole log file, so the date a line existed does not
 # rest on git metadata or on Veridion. See transparency-log/TIMESTAMPS.md.
 #
+# The same log is also anchored in Bitcoin with OpenTimestamps
+# (transparency-log/ots/): a hash-only proof that needs no key or signature
+# and no trust in any one authority. Pending proofs are completed on later runs.
+#
 # The only credential is this repository's own GITHUB_TOKEN with
 # contents: write. No Veridion secret is involved; the endpoint is public.
 
@@ -59,6 +63,18 @@ jobs:
         if: steps.append.outputs.action == 'appended'
         run: bash transparency-log/timestamp.sh
 
+      - name: Install the OpenTimestamps client
+        id: ots_install
+        continue-on-error: true
+        run: |
+          pipx install opentimestamps-client==0.7.2
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Anchor the log in Bitcoin (OpenTimestamps)
+        if: steps.append.outputs.action == 'appended' && steps.ots_install.outcome == 'success'
+        continue-on-error: true
+        run: bash transparency-log/ots.sh stamp
+
       - name: Commit and push
         if: steps.append.outputs.action == 'appended'
         run: |
@@ -67,3 +83,16 @@ jobs:
           git add -A transparency-log
           git commit -m "log: ${{ steps.append.outputs.line }}"
           git push origin HEAD:main
+
+      - name: Complete pending Bitcoin proofs
+        if: steps.ots_install.outcome == 'success'
+        continue-on-error: true
+        run: |
+          bash transparency-log/ots.sh upgrade
+          if [ -n "$(git status --porcelain transparency-log/ots)" ]; then
+            git config user.name "veridion-transparency-log"
+            git config user.email "support@veridionmarkets.com"
+            git add transparency-log/ots
+            git commit -m "ots: record Bitcoin block attestations"
+            git push origin HEAD:main
+          fi
