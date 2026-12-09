@@ -11,24 +11,19 @@ name: Transparency log
 # authorities over the whole log file, so the date a line existed does not
 # rest on git metadata or on Veridion. See transparency-log/TIMESTAMPS.md.
 #
-# The same log is also anchored in Bitcoin with OpenTimestamps
-# (transparency-log/ots/): a hash-only proof that needs no key or signature
-# and no trust in any one authority. Pending proofs are completed on later runs.
+# Each line is also signed with the NIST post-quantum signature standards
+# ML-DSA-87 (FIPS 204) and SLH-DSA-SHA2-256s (FIPS 205) once the founder has
+# committed the public keys and set the two private-key secrets. See
+# transparency-log/keys/README.md. Signing never holds back the log line: the
+# line is committed first, and a signing failure turns the run red afterwards.
 #
-# The only credential is this repository's own GITHUB_TOKEN with
-# contents: write. No Veridion secret is involved; the endpoint is public.
+# Credentials: this repository's own GITHUB_TOKEN with contents: write, and
+# the two signing-key secrets, read only by the signing step. No Veridion
+# service secret is involved; the endpoint is public.
 
 on:
-  # One run a day has missed days (no line for 2026-11-27, 11-30 or 12-06):
-  # the snapshot has finished as late as 08:59 UTC, and a run that finds the
-  # export not ready, or the endpoint unreachable, writes nothing.
-  # Later runs retry the same day; append.mjs is idempotent, so a day that is
-  # already present is a no-op and a conflicting line still fails.
   schedule:
     - cron: "30 8 * * *"
-    - cron: "45 10 * * *"
-    - cron: "15 14 * * *"
-    - cron: "15 20 * * *"
   workflow_dispatch:
 
 permissions:
@@ -41,15 +36,16 @@ concurrency:
 jobs:
   commit-daily-root:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
+      # Node 24.7+ ships OpenSSL 3.5, which provides ML-DSA and SLH-DSA.
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Append today's commitment
         id: append
@@ -63,20 +59,19 @@ jobs:
         if: steps.append.outputs.action == 'appended'
         run: bash transparency-log/timestamp.sh
 
-      - name: Install the OpenTimestamps client
-        id: ots_install
+      - name: Sign today's line (ML-DSA-87 and SLH-DSA-SHA2-256s)
+        id: sign
         continue-on-error: true
+        env:
+          TLOG_ML_DSA_87_KEY: ${{ secrets.TLOG_ML_DSA_87_KEY }}
+          TLOG_SLH_DSA_KEY: ${{ secrets.TLOG_SLH_DSA_KEY }}
         run: |
-          pipx install opentimestamps-client==0.7.2
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Anchor the log in Bitcoin (OpenTimestamps)
-        if: steps.append.outputs.action == 'appended' && steps.ots_install.outcome == 'success'
-        continue-on-error: true
-        run: bash transparency-log/ots.sh stamp
+          set -o pipefail
+          node transparency-log/pq-signatures.mjs sign | tee sign.json
+          echo "action=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("sign.json","utf8")).action)')" >> "$GITHUB_OUTPUT"
 
       - name: Commit and push
-        if: steps.append.outputs.action == 'appended'
+        if: steps.append.outputs.action == 'appended' || steps.sign.outputs.action == 'signed'
         run: |
           git config user.name "veridion-transparency-log"
           git config user.email "support@veridionmarkets.com"
@@ -84,15 +79,14 @@ jobs:
           git commit -m "log: ${{ steps.append.outputs.line }}"
           git push origin HEAD:main
 
-      - name: Complete pending Bitcoin proofs
-        if: steps.ots_install.outcome == 'success'
-        continue-on-error: true
+      - name: Post-quantum self-test (throwaway keys, nothing written)
+        run: node transparency-log/pq-signatures.mjs self-test
+
+      - name: Verify every committed signature
+        run: node transparency-log/pq-signatures.mjs verify
+
+      - name: Fail when signing failed
+        if: steps.sign.outcome == 'failure'
         run: |
-          bash transparency-log/ots.sh upgrade
-          if [ -n "$(git status --porcelain transparency-log/ots)" ]; then
-            git config user.name "veridion-transparency-log"
-            git config user.email "support@veridionmarkets.com"
-            git add transparency-log/ots
-            git commit -m "ots: record Bitcoin block attestations"
-            git push origin HEAD:main
-          fi
+          cat sign.json || true
+          exit 1
